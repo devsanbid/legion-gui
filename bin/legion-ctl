@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Legion hardware helper for the sanbid.legion Omarchy plugin.
+
+Commands print one JSON object on stdout. Privileged writes use `sudo -n`.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+PLUGIN_ID = "sanbid.legion"
+DMI_PRODUCT = "/sys/devices/virtual/dmi/id/product_name"
+DMI_FAMILY = "/sys/devices/virtual/dmi/id/product_family"
+DMI_BIOS = "/sys/devices/virtual/dmi/id/bios_version"
+PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
+PLATFORM_CHOICES = "/sys/firmware/acpi/platform_profile_choices"
+ATTR_ROOT = "/sys/devices/virtual/firmware-attributes/lenovo-wmi-other-0/attributes"
+BATTERY = "/sys/class/power_supply/BAT1"
+ITE_IDS = {
+    (0x048D, 0xC994),
+    (0x048D, 0xC995),
+    (0x048D, 0xC993),
+    (0x048D, 0xC985),
+    (0x048D, 0xC984),
+    (0x048D, 0xC965),
+    (0x048D, 0xC955),
+    (0x048D, 0xC992),
+    (0x048D, 0xC101),
+}
+PROFILE_EPP = {
+    "low-power": "power",
+    "balanced": "balance_power",
+    "performance": "balance_performance",
+    "max-power": "performance",
+}
+KEYBOARD_EFFECTS = {
+    "off": 1,
+    "static": 1,
+    "breath": 3,
+    "wave": 4,
+    "hue": 6,
+}
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def read_int(path: str):
+    text = read_text(path)
+    if text == "":
+        return None
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+def write_text(path: str, value: str) -> None:
+    payload = str(value)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        return
+    except PermissionError:
+        pass
+    result = subprocess.run(
+        ["sudo", "-n", "tee", path],
+        input=payload + "\n",
+        text=True,
+        capture_output=True,
+        timeout=8,
+    )
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "permission denied").strip()
+        raise RuntimeError(err or "could not write " + path)
+
+
+def run(cmd: list[str], timeout: float = 4) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def hypr_json(args: list[str]):
+    try:
+        out = run(["hyprctl", "-j", *args], timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0 or not (out.stdout or "").strip():
+        return None
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def parse_mode(raw: str):
+    text = re.sub(r"Hz$", "", str(raw or "").strip(), flags=re.I)
+    match = re.match(r"(\d+)x(\d+)@([\d.]+)$", text)
+    if not match:
+        return None
+    return {
+        "width": int(match.group(1)),
+        "height": int(match.group(2)),
+        "refresh": float(match.group(3)),
+        "id": "%sx%s@%s" % (match.group(1), match.group(2), match.group(3)),
+    }
+
+
+def format_mode_hz(hz: float) -> str:
+    return "%.2f" % float(hz)
+
+
+def find_vpc_file(name: str) -> str:
+    candidates = [
+        "/sys/bus/platform/devices/VPC2004:00/" + name,
+        "/sys/devices/platform/VPC2004:00/" + name,
+    ]
+    candidates.extend(sorted(glob.glob("/sys/devices/pci*/0000:*/PNP0C09:*/VPC2004:*/" + name)))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def find_hidraw() -> dict:
+    for node in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
+        text = read_text(node)
+        hid_id = ""
+        hid_name = ""
+        for line in text.splitlines():
+            if line.startswith("HID_ID="):
+                hid_id = line.split("=", 1)[1].strip()
+            elif line.startswith("HID_NAME="):
+                hid_name = line.split("=", 1)[1].strip()
+        parts = hid_id.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            vendor = int(parts[1], 16)
+            product = int(parts[2], 16)
+        except ValueError:
+            continue
+        if (vendor, product) not in ITE_IDS:
+            continue
+        hidraw = "/dev/" + os.path.basename(os.path.dirname(os.path.dirname(node)))
+        return {
+            "present": True,
+            "hidraw": hidraw,
+            "id": "%04x:%04x" % (vendor, product),
+            "name": hid_name,
+        }
+    return {"present": False, "hidraw": "", "id": "", "name": ""}
+
+
+def parse_monitor(raw: dict) -> dict:
+    modes = []
+    for item in raw.get("availableModes") or []:
+        parsed = parse_mode(item)
+        if parsed:
+            modes.append(parsed)
+    return {
+        "name": raw.get("name") or "",
+        "width": int(raw.get("width") or 0),
+        "height": int(raw.get("height") or 0),
+        "refresh": float(raw.get("refreshRate") or 0),
+        "x": int(raw.get("x") or 0),
+        "y": int(raw.get("y") or 0),
+        "scale": float(raw.get("scale") or 1),
+        "transform": int(raw.get("transform") or 0),
+        "vrr": bool(raw.get("vrr")),
+        "disabled": bool(raw.get("disabled")),
+        "focused": bool(raw.get("focused")),
+        "available": modes,
+    }
+
+
+def is_laptop(name: str) -> bool:
+    return bool(re.match(r"^(eDP|LVDS|DSI)(-|$)", name or "", re.I))
+
+
+def pick_monitor(monitors: list[dict], preferred: str = "") -> dict | None:
+    if preferred:
+        for mon in monitors:
+            if mon["name"] == preferred and not mon["disabled"]:
+                return mon
+    for mon in monitors:
+        if is_laptop(mon["name"]) and not mon["disabled"]:
+            return mon
+    for mon in monitors:
+        if not mon["disabled"]:
+            return mon
+    return None
+
+
+def lua_quote(value: str) -> str:
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def lua_monitor(mon: dict, hz: float) -> str:
+    scale = float(mon.get("scale") or 1)
+    if abs(scale - round(scale)) < 1e-6:
+        scale_lua = str(int(round(scale)))
+    else:
+        scale_lua = ("%f" % scale).rstrip("0").rstrip(".")
+    mode = "%dx%d@%s" % (mon["width"], mon["height"], format_mode_hz(hz))
+    position = "%dx%d" % (int(mon.get("x") or 0), int(mon.get("y") or 0))
+    vrr = 1 if mon.get("vrr") else 0
+    return (
+        "hl.monitor({ output = %s, mode = %s, position = %s, scale = %s, vrr = %s })"
+        % (lua_quote(mon["name"]), lua_quote(mode), lua_quote(position), scale_lua, vrr)
+    )
+
+
+def sysfs_flag(path: str) -> bool | None:
+    if not path:
+        return None
+    text = read_text(path)
+    if text == "":
+        return None
+    return text.strip() not in ("0", "off", "false")
+
+
+def milli(path: str, scale: float = 0.001):
+    value = read_int(path)
+    if value is None:
+        return None
+    return round(value * scale, 1)
+
+
+def hwmon_by_name(wanted: str) -> str:
+    for path in glob.glob("/sys/class/hwmon/hwmon*"):
+        if read_text(os.path.join(path, "name")) == wanted:
+            return path
+    return ""
+
+
+def attr_int(name: str, field: str):
+    return read_int(os.path.join(ATTR_ROOT, name, field))
+
+
+def tdp_block() -> dict:
+    return {
+        "pl1": attr_int("ppt_pl1_spl", "current_value"),
+        "pl2": attr_int("ppt_pl2_sppt", "current_value"),
+        "pl1Min": attr_int("ppt_pl1_spl", "min_value"),
+        "pl1Max": attr_int("ppt_pl1_spl", "max_value"),
+        "pl2Min": attr_int("ppt_pl2_sppt", "min_value"),
+        "pl2Max": attr_int("ppt_pl2_sppt", "max_value"),
+        "pl1Default": attr_int("ppt_pl1_spl", "default_value"),
+        "pl2Default": attr_int("ppt_pl2_sppt", "default_value"),
+    }
+
+
+def parse_charge_types(raw: str) -> dict:
+    current = ""
+    options = []
+    for token in (raw or "").split():
+        match = re.match(r"^\[(.+)\]$", token)
+        if match:
+            current = match.group(1)
+            options.append(current)
+        elif token:
+            options.append(token)
+    return {"chargeType": current, "chargeTypes": options}
+
+
+def gfx_block() -> dict:
+    data = {"mode": "", "supported": [], "vendor": "", "power": "", "pending": ""}
+    try:
+        data["mode"] = run(["supergfxctl", "-g"], timeout=2).stdout.strip()
+        supported = run(["supergfxctl", "-s"], timeout=2).stdout.strip()
+        inner = supported.strip("[]")
+        data["supported"] = [part.strip() for part in inner.split(",") if part.strip()]
+        data["vendor"] = run(["supergfxctl", "-V"], timeout=2).stdout.strip()
+        data["power"] = run(["supergfxctl", "-S"], timeout=2).stdout.strip()
+        pending = run(["supergfxctl", "-P"], timeout=2).stdout.strip()
+        data["pending"] = "" if pending.lower() in ("", "unknown", "none") else pending
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return data
+
+
+def nvidia_block(gfx_mode: str) -> dict:
+    empty = {
+        "name": "",
+        "temp": None,
+        "powerW": None,
+        "clockMHz": None,
+        "util": None,
+        "memUsed": None,
+        "memTotal": None,
+        "pstate": "",
+        "available": False,
+    }
+    if gfx_mode.lower() == "integrated":
+        return empty
+    try:
+        out = run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,temperature.gpu,power.draw,clocks.sm,utilization.gpu,memory.used,memory.total,pstate",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=1.4,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return empty
+    if out.returncode != 0 or not out.stdout.strip():
+        return empty
+    parts = [part.strip() for part in out.stdout.strip().split(",")]
+    if len(parts) < 8:
+        return empty
+
+    def num(index):
+        try:
+            text = parts[index]
+            if text in ("", "[N/A]", "N/A", "[Not Supported]"):
+                return None
+            return float(text)
+        except (ValueError, IndexError):
+            return None
+
+    return {
+        "name": parts[0],
+        "temp": num(1),
+        "powerW": num(2),
+        "clockMHz": num(3),
+        "util": num(4),
+        "memUsed": num(5),
+        "memTotal": num(6),
+        "pstate": parts[7],
+        "available": True,
+    }
+
+
+def cpu_name() -> str:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def mem_block() -> dict:
+    total = avail = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    used = max(0, total - avail)
+    return {"memTotal": total, "memUsed": used}
+
+
+def battery_block() -> dict:
+    energy_now = read_int(os.path.join(BATTERY, "energy_now"))
+    energy_full = read_int(os.path.join(BATTERY, "energy_full"))
+    energy_design = read_int(os.path.join(BATTERY, "energy_full_design"))
+    power_now = read_int(os.path.join(BATTERY, "power_now"))
+    voltage = read_int(os.path.join(BATTERY, "voltage_now"))
+    cycles = read_int(os.path.join(BATTERY, "cycle_count"))
+    capacity = read_int(os.path.join(BATTERY, "capacity"))
+    status = read_text(os.path.join(BATTERY, "status"))
+    health = None
+    if energy_full and energy_design:
+        health = round(100.0 * energy_full / energy_design, 1)
+    charge = parse_charge_types(read_text(os.path.join(BATTERY, "charge_types")))
+    return {
+        "capacity": capacity,
+        "status": status,
+        "energyNowWh": round(energy_now / 1_000_000, 2) if energy_now else None,
+        "energyFullWh": round(energy_full / 1_000_000, 2) if energy_full else None,
+        "energyDesignWh": round(energy_design / 1_000_000, 2) if energy_design else None,
+        "powerW": round(abs(power_now) / 1_000_000, 2) if power_now else None,
+        "voltage": round(voltage / 1_000_000, 2) if voltage else None,
+        "cycles": cycles,
+        "health": health,
+        **charge,
+    }
+
+
+def telemetry(gfx_mode: str) -> dict:
+    core = hwmon_by_name("coretemp")
+    nvme = hwmon_by_name("nvme")
+    fan = hwmon_by_name("acpi_fan")
+    ram_temps = []
+    for path in glob.glob("/sys/class/hwmon/hwmon*"):
+        if read_text(os.path.join(path, "name")) == "spd5118":
+            value = milli(os.path.join(path, "temp1_input"))
+            if value is not None:
+                ram_temps.append(value)
+    nvidia = nvidia_block(gfx_mode)
+    epp = read_text("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+    governor = read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    load = read_text("/proc/loadavg").split()
+    mem = mem_block()
+    return {
+        "cpuName": cpu_name(),
+        "cpuTemp": milli(os.path.join(core, "temp1_input")) if core else None,
+        "gpuTemp": nvidia.get("temp"),
+        "gpuName": nvidia.get("name") or "",
+        "gpuPowerW": nvidia.get("powerW"),
+        "gpuUtil": nvidia.get("util"),
+        "gpuClockMHz": nvidia.get("clockMHz"),
+        "gpuMemUsed": nvidia.get("memUsed"),
+        "gpuMemTotal": nvidia.get("memTotal"),
+        "gpuPstate": nvidia.get("pstate") or "",
+        "gpuAvailable": nvidia.get("available") is True,
+        "nvmeTemp": milli(os.path.join(nvme, "temp1_input")) if nvme else None,
+        "ramTemp": round(sum(ram_temps) / len(ram_temps), 1) if ram_temps else None,
+        "fanRpm": read_int(os.path.join(fan, "fan1_input")) if fan else None,
+        "epp": epp,
+        "governor": governor,
+        "load1": float(load[0]) if load else None,
+        **mem,
+    }
+
+
+def status_payload(preferred: str = "") -> dict:
+    monitors_raw = hypr_json(["monitors"]) or []
+    monitors = [parse_monitor(item) for item in monitors_raw if isinstance(item, dict)]
+    chosen = pick_monitor(monitors, preferred)
+    gfx = gfx_block()
+    battery = battery_block()
+    ac_online = read_text("/sys/class/power_supply/ACAD/online") == "1"
+    on_battery = (battery.get("status") or "").lower() == "discharging" and not ac_online
+    product_code = read_text(DMI_PRODUCT)
+    family = read_text(DMI_FAMILY)
+    return {
+        "ok": True,
+        "pluginId": PLUGIN_ID,
+        "product": family or product_code or "Legion",
+        "productCode": product_code,
+        "family": family,
+        "bios": read_text(DMI_BIOS),
+        "onBattery": on_battery,
+        "capacity": battery.get("capacity"),
+        "conservation": sysfs_flag(find_vpc_file("conservation_mode")),
+        "fnLock": sysfs_flag(find_vpc_file("fn_lock")),
+        "usbCharging": sysfs_flag(find_vpc_file("usb_charging")),
+        "camera": sysfs_flag(find_vpc_file("camera_power")),
+        "fanMode": read_int(find_vpc_file("fan_mode")),
+        "fanModeSupported": False,
+        "profile": read_text(PLATFORM_PROFILE) or "",
+        "profiles": [item for item in read_text(PLATFORM_CHOICES).split() if item],
+        "tdp": tdp_block(),
+        "battery": battery,
+        "gfx": gfx,
+        "telemetry": telemetry(gfx.get("mode") or ""),
+        "monitor": chosen,
+        "keyboard": find_hidraw(),
+    }
+
+
+def set_rate(hz: float, preferred: str = "") -> dict:
+    payload = status_payload(preferred)
+    mon = payload.get("monitor")
+    if not mon:
+        raise RuntimeError("no laptop panel found")
+    available = [item["refresh"] for item in mon.get("available") or []]
+    if available:
+        nearest = min(available, key=lambda item: abs(item - hz))
+        hz = nearest
+    body = lua_monitor(mon, hz)
+    result = run(["hyprctl", "eval", body], timeout=6)
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "hyprctl eval failed").strip()
+        raise RuntimeError(err)
+    after = status_payload(preferred)
+    after["appliedHz"] = hz
+    after["eval"] = body
+    return after
+
+
+def set_epp(name: str) -> None:
+    for path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
+        try:
+            write_text(path, name)
+        except RuntimeError:
+            continue
+
+
+def set_profile(name: str) -> dict:
+    write_text(PLATFORM_PROFILE, name)
+    epp = PROFILE_EPP.get(name)
+    if epp:
+        set_epp(epp)
+    return status_payload()
+
+
+def set_tdp(pl1: int, pl2: int) -> dict:
+    pl1_path = os.path.join(ATTR_ROOT, "ppt_pl1_spl", "current_value")
+    pl2_path = os.path.join(ATTR_ROOT, "ppt_pl2_sppt", "current_value")
+    if not os.path.isfile(pl1_path):
+        raise RuntimeError("CPU power limits are not available")
+    write_text(pl1_path, str(int(pl1)))
+    write_text(pl2_path, str(int(pl2)))
+    return status_payload()
+
+
+def set_charge_type(name: str) -> dict:
+    path = os.path.join(BATTERY, "charge_types")
+    write_text(path, name)
+    conservation = find_vpc_file("conservation_mode")
+    if conservation:
+        write_text(conservation, "1" if name == "Long_Life" else "0")
+    return status_payload()
+
+
+def set_gfx(mode: str) -> dict:
+    result = run(["supergfxctl", "-m", mode], timeout=8)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout or "supergfxctl failed").strip())
+    payload = status_payload()
+    payload["gfxMessage"] = (result.stdout or "").strip()
+    return payload
+
+
+def ioctl_feature(path: str, packet: bytes) -> None:
+    import fcntl
+
+    length = len(packet)
+    request = 0xC0004806 | (length << 16)
+    buf = bytearray(packet)
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, request, buf, True)
+    finally:
+        os.close(fd)
+
+
+def set_keyboard(effect: int, colors: list[tuple[int, int, int]], brightness: int, speed: int) -> dict:
+    info = find_hidraw()
+    if not info.get("present"):
+        raise RuntimeError("no ITE keyboard controller found")
+    packet = bytearray(32)
+    packet[0] = 0xCC
+    packet[1] = 0x16
+    packet[2] = int(effect)
+    packet[3] = max(1, min(4, int(speed)))
+    packet[4] = 1 if effect == 0 else max(1, min(2, int(brightness)))
+    offset = 5
+    padded = list(colors[:4])
+    while len(padded) < 4:
+        padded.append(padded[-1] if padded else (0, 0, 0))
+    for red, green, blue in padded:
+        packet[offset] = max(0, min(255, int(red)))
+        packet[offset + 1] = max(0, min(255, int(green)))
+        packet[offset + 2] = max(0, min(255, int(blue)))
+        offset += 3
+    path = info["hidraw"]
+    try:
+        ioctl_feature(path, bytes(packet))
+    except PermissionError:
+        encoded = packet.hex()
+        script = (
+            "import fcntl,os,sys\n"
+            "p=bytes.fromhex(sys.argv[1]); n=len(p); req=0xC0004806|(n<<16)\n"
+            "fd=os.open(sys.argv[2], os.O_RDWR)\n"
+            "try:\n"
+            "    fcntl.ioctl(fd, req, bytearray(p), True)\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+        )
+        result = subprocess.run(
+            ["sudo", "-n", sys.executable, "-c", script, encoded, path],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout or "keyboard write failed").strip())
+    except OSError as exc:
+        raise RuntimeError(str(exc)) from exc
+    info["ok"] = True
+    info["effect"] = effect
+    info["brightness"] = brightness
+    info["speed"] = speed
+    return info
+
+
+def parse_rgb(args: list[str], start: int) -> tuple[int, int, int]:
+    return (int(args[start]), int(args[start + 1]), int(args[start + 2]))
+
+
+def fail(message: str) -> int:
+    sys.stdout.write(json.dumps({"ok": False, "error": message}) + "\n")
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        sys.stdout.write(
+            "usage: legion-ctl status [output]\n"
+            "       legion-ctl set-rate <hz> [output]\n"
+            "       legion-ctl set-conservation 0|1\n"
+            "       legion-ctl set-fn-lock 0|1\n"
+            "       legion-ctl set-usb-charging 0|1\n"
+            "       legion-ctl set-camera 0|1\n"
+            "       legion-ctl set-fan-mode <n>\n"
+            "       legion-ctl set-profile <name>\n"
+            "       legion-ctl set-tdp <pl1> <pl2>\n"
+            "       legion-ctl set-charge-type Fast|Standard|Long_Life\n"
+            "       legion-ctl set-gfx Hybrid|Integrated\n"
+            "       legion-ctl set-keyboard off|static|breath|wave|hue ...\n"
+        )
+        return 0
+    cmd = argv[0]
+    try:
+        if cmd == "status":
+            preferred = argv[1] if len(argv) > 1 else ""
+            sys.stdout.write(json.dumps(status_payload(preferred)) + "\n")
+            return 0
+        if cmd == "set-rate":
+            if len(argv) < 2:
+                return fail("set-rate needs a refresh rate")
+            sys.stdout.write(json.dumps(set_rate(float(argv[1]), argv[2] if len(argv) > 2 else "")) + "\n")
+            return 0
+        if cmd in ("set-conservation", "set-fn-lock", "set-usb-charging", "set-camera"):
+            if len(argv) < 2:
+                return fail(cmd + " needs 0 or 1")
+            key = {
+                "set-conservation": "conservation_mode",
+                "set-fn-lock": "fn_lock",
+                "set-usb-charging": "usb_charging",
+                "set-camera": "camera_power",
+            }[cmd]
+            path = find_vpc_file(key)
+            if not path:
+                return fail(key + " is not available on this machine")
+            on = argv[1] not in ("0", "off", "false")
+            write_text(path, "1" if on else "0")
+            if cmd == "set-conservation":
+                charge = os.path.join(BATTERY, "charge_types")
+                if os.path.isfile(charge):
+                    write_text(charge, "Long_Life" if on else "Standard")
+            sys.stdout.write(json.dumps(status_payload()) + "\n")
+            return 0
+        if cmd == "set-fan-mode":
+            path = find_vpc_file("fan_mode")
+            if not path:
+                return fail("fan_mode is not available")
+            wanted = str(int(argv[1]))
+            write_text(path, wanted)
+            if read_text(path) != wanted:
+                return fail(
+                    "this Legion ignores the IdeaPad EC fan switch "
+                    "(kernel: fan reporting/tuning unsupported). "
+                    "Use Performance Quiet / Max instead."
+                )
+            sys.stdout.write(json.dumps(status_payload()) + "\n")
+            return 0
+        if cmd == "set-profile":
+            sys.stdout.write(json.dumps(set_profile(argv[1])) + "\n")
+            return 0
+        if cmd == "set-tdp":
+            if len(argv) < 3:
+                return fail("set-tdp needs pl1 and pl2")
+            sys.stdout.write(json.dumps(set_tdp(int(argv[1]), int(argv[2]))) + "\n")
+            return 0
+        if cmd == "set-charge-type":
+            sys.stdout.write(json.dumps(set_charge_type(argv[1])) + "\n")
+            return 0
+        if cmd == "set-gfx":
+            sys.stdout.write(json.dumps(set_gfx(argv[1])) + "\n")
+            return 0
+        if cmd == "set-keyboard":
+            if len(argv) < 2:
+                return fail("set-keyboard needs an effect")
+            mode = argv[1]
+            effect = KEYBOARD_EFFECTS.get(mode)
+            if effect is None:
+                return fail("unknown lighting effect")
+            brightness = 2
+            speed = 2
+            colors = [(0, 0, 0)] * 4
+            if mode == "off":
+                brightness = 1
+            elif mode == "zones":
+                brightness = int(argv[2]) if len(argv) > 2 else 2
+                speed = int(argv[3]) if len(argv) > 3 else 2
+                effect = int(argv[4]) if len(argv) > 4 else 1
+                raw = argv[5:]
+                parsed = []
+                for i in range(0, min(len(raw), 12), 3):
+                    parsed.append(parse_rgb(raw, i))
+                colors = parsed or colors
+            elif mode == "hue":
+                brightness = int(argv[2]) if len(argv) > 2 else 2
+                speed = int(argv[3]) if len(argv) > 3 else 3
+                colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)]
+            else:
+                if len(argv) < 5:
+                    return fail(mode + " needs r g b")
+                rgb = parse_rgb(argv, 2)
+                colors = [rgb, rgb, rgb, rgb]
+                brightness = int(argv[5]) if len(argv) > 5 else 2
+                speed = int(argv[6]) if len(argv) > 6 else 2
+            info = set_keyboard(effect, colors, brightness, speed)
+            payload = status_payload()
+            payload["keyboard"] = info
+            sys.stdout.write(json.dumps(payload) + "\n")
+            return 0
+        return fail("unknown command: " + cmd)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        return fail(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Legion
+GenericName=Legion laptop controls
+Comment=Legion Vantage: performance, thermals, battery, RGB, GPU, and display
+Exec=omarchy-shell shell toggle sanbid.legion
+TryExec=omarchy-shell
+Icon=@ICON@
+Terminal=false
+StartupNotify=false
+Categories=Settings;HardwareSettings;DesktopSettings;
+Keywords=legion;lenovo;refresh;hz;battery;fan;keyboard;rgb;
+X-Sanbid-Legion-Managed=true

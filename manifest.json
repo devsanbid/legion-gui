@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "sanbid.legion",
+  "name": "Legion",
+  "version": "2.0.0",
+  "author": "sanbid",
+  "license": "MIT",
+  "description": "Legion Vantage for Omarchy: live CPU/GPU/fan telemetry, Quiet–Max performance and custom TDP, 240/60 Hz with the charger, conservation and rapid charge, 4-zone RGB, Hybrid GPU, Fn lock, USB, and camera. Open from Setup → Legion or: omarchy-shell shell toggle sanbid.legion",
+  "kinds": ["panel", "service"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Panel.qml",
+    "service": "Service.qml"
+  }
+}
